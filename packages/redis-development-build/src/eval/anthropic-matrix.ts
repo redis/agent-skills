@@ -640,7 +640,9 @@ async function runClaudeWithRetry(input: ClaudeInput): Promise<CommandResult> {
       if (attempt >= CLAUDE_ATTEMPTS) throw error
       const waitMs = CLAUDE_RETRY_BASE_MS * 2 ** (attempt - 1)
       logProgress(
-        `[retry] ${input.model} attempt ${attempt}/${CLAUDE_ATTEMPTS} failed, retrying in ${waitMs / 1000}s`
+        `[retry] ${input.model} attempt ${attempt}/${CLAUDE_ATTEMPTS} failed (${retryReason(
+          error
+        )}), retrying in ${waitMs / 1000}s`
       )
       await delay(waitMs)
     }
@@ -653,6 +655,30 @@ function failedAttemptCostUsd(error: unknown): number {
   const stdout = (error as { result?: CommandResult })?.result?.stdout
   if (!stdout) return 0
   return commandUsageSummary(stdout).total_cost_usd ?? 0
+}
+
+// A failed command's message opens with the full command line, which embeds the
+// whole eval prompt, so dig the cause out of the CLI's output instead: its JSON
+// `result` on stdout (where it reports API errors), else stderr, else the exit code.
+// Other errors, such as an unparseable judge reply, keep their first message line.
+const RETRY_REASON_MAX_CHARS = 200
+
+function retryReason(error: unknown): string {
+  const failure = error as { result?: CommandResult; exitCode?: number | null }
+  let reason: string
+  if (failure?.result && 'exitCode' in failure) {
+    const parsed = tryParseJson(failure.result.stdout.trim())
+    reason =
+      (typeof parsed?.result === 'string' && parsed.result.trim()) ||
+      failure.result.stderr.trim() ||
+      `exit code ${failure.exitCode}`
+  } else {
+    reason = error instanceof Error ? error.message.split('\n')[0] : String(error)
+  }
+  reason = reason.replace(/\s+/g, ' ').trim()
+  return reason.length > RETRY_REASON_MAX_CHARS
+    ? `${reason.slice(0, RETRY_REASON_MAX_CHARS - 3)}...`
+    : reason
 }
 
 function delay(ms: number): Promise<void> {
@@ -675,9 +701,9 @@ async function withJudgeRetry<T extends { grading: CommandResult }>(
       if (tries >= CLAUDE_ATTEMPTS) throw error
       const waitMs = CLAUDE_RETRY_BASE_MS * 2 ** (tries - 1)
       logProgress(
-        `[retry] judge attempt ${tries}/${CLAUDE_ATTEMPTS} failed (${
-          error instanceof Error ? error.message.split('\n')[0] : error
-        }), retrying in ${waitMs / 1000}s`
+        `[retry] judge attempt ${tries}/${CLAUDE_ATTEMPTS} failed (${retryReason(
+          error
+        )}), retrying in ${waitMs / 1000}s`
       )
       await delay(waitMs)
     }
@@ -738,7 +764,7 @@ async function runCommand(
                 `stderr: ${result.stderr.trim() || '(empty)'}\n` +
                 `stdout: ${result.stdout.trim().slice(0, 2000) || '(empty)'}`
             ),
-            { result }
+            { result, exitCode: code }
           )
         )
       }
